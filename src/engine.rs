@@ -48,7 +48,7 @@ fn enclosing(o: &Options, c: &Coverage, site: &Site) -> Result<Option<Vec<String
     {
         return Ok(None);
     }
-    for &line in &site.edit.entry_lines {
+    for line in site.edit.entry_lines() {
         if let Some(contexts) = c.candidates(&site.path, line)? {
             let attributed = if contexts.is_empty() {
                 // Hits without a test come from boot or suite setup.
@@ -435,6 +435,19 @@ async fn baseline(
         (project.tests.clone(), "original full suite")
     };
     let narrowed = request.get("tests").is_some() || request.get("locations").is_some();
+    // Record how the selection was made before a zero-hit or skipped test
+    // can end the run. Later probe diagnostics may supply a more specific reason.
+    if narrowed
+        && o.counterless_coverage == CounterlessCoverage::Enclosing
+        && let Some(c) = &imported
+    {
+        for site in project.sites.iter_mut().filter(|s| s.pending()) {
+            if enclosing(o, c, site)?.is_some() {
+                site.record["coverageReason"] =
+                    json!("Tests selected from the enclosing statement");
+            }
+        }
+    }
     request["files"] = json!(files);
     let dir = tempfile::tempdir()?;
     let capture = o.coverage != CoverageMode::Off;
@@ -626,7 +639,6 @@ async fn baseline(
     let mut file_tests = HashMap::new();
     let mut uncertain = BTreeSet::new();
     let mut needs_probe = BTreeSet::new();
-    let mut enclosed = vec![];
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let sharing = verified.is_some() || o.prepare_baseline.is_some();
     let keep_sources = sharing || direct && verify_startup;
@@ -662,9 +674,6 @@ async fn baseline(
                     probe_default(o, site) || c.counterless(&site.path, site.line, site.end_line);
                 if probe {
                     needs_probe.insert(site.index);
-                }
-                if narrowed && enclosing(o, c, site)?.is_some() {
-                    enclosed.push(site.index);
                 }
                 let contexts = keys(o, c, site)?;
                 if contexts.iter().any(|s| s == "<static>") {
@@ -1195,16 +1204,6 @@ async fn baseline(
                     .is_some_and(|ids| minitest || ids.len() == count)
             {
                 site.file_scope = Some(scope.clone());
-            }
-        }
-    }
-    // SimpleCov credits a group hook to the preceding example, so this
-    // selection can miss a test. Do not present a survivor as fully verified.
-    if !unscoped {
-        for index in enclosed {
-            let record = &mut project.sites[index].record;
-            if record["status"] == "Pending" && record.get("coverageReason").is_none() {
-                record["coverageReason"] = json!("Tests selected from the enclosing statement");
             }
         }
     }

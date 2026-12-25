@@ -12,7 +12,7 @@ Add [ruby-mutation-testing](https://rubygems.org/gems/ruby-mutation-testing) to 
 
 ```ruby
 group :test do
-  gem "ruby-mutation-testing", "0.2.23", require: false
+  gem "ruby-mutation-testing", "0.2.24", require: false
   gem "simplecov", "~> 1.3", require: false
 end
 ```
@@ -159,7 +159,7 @@ For the first release, register `.github/workflows/publish.yml` as `publish.yml`
 On an Apple Silicon Mac, check out the clean release tag and authenticate the GitHub CLI. Use Ruby 4 with the package test dependencies from `script/ci.sh`, including `json_schemer`.
 
 ```sh
-TAG=v0.2.23
+TAG=v0.2.24
 gh workflow run darwin-trial.yml --ref "$TAG" -f builder=ubuntu-24.04-arm
 # Once the run succeeds, use its numeric run ID.
 script/verify-darwin.sh "$RUN_ID"

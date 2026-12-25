@@ -6,6 +6,7 @@ use std::{
     collections::HashSet,
     io::Write,
     process::{Command, Stdio},
+    sync::Arc,
 };
 
 mod instrument;
@@ -23,16 +24,33 @@ pub struct Mutation {
     pub static_site: bool,
     #[serde(skip)]
     pub array_entry: Option<usize>,
-    /// Lines Ruby reaches before this edit in the same method or block,
-    /// nearest first. A later counter could be skipped or belong to a callback.
     #[serde(skip)]
-    pub entry_lines: Vec<usize>,
+    entry: Option<usize>,
+    #[serde(skip)]
+    history: Option<Arc<[Entry]>>,
     #[serde(skip)]
     pub default_definition_line: Option<usize>,
     #[serde(skip)]
     pub inline_branch: bool,
     #[serde(skip)]
     pub probe_span: Option<std::ops::Range<usize>>,
+}
+
+// Each statement links to its predecessor. Edits in one file share the table
+// so long methods do not copy a growing prefix for every mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    line: usize,
+    previous: Option<usize>,
+}
+
+impl Mutation {
+    /// Statements reached before this edit in the same method or block, nearest first.
+    pub fn entry_lines(&self) -> impl Iterator<Item = usize> + '_ {
+        let history = self.history.as_deref().unwrap_or_default();
+        std::iter::successors(self.entry, move |&i| history[i].previous)
+            .map(move |i| history[i].line)
+    }
 }
 
 // (compiled start, template start, length), in bytes
@@ -142,6 +160,17 @@ pub fn generate_filtered(
     version: Version,
     select: impl FnOnce(&mut Vec<Mutation>) -> Result<()>,
 ) -> Result<Vec<Mutation>> {
+    generate_for_coverage(path, source, rails, version, false, select)
+}
+
+pub fn generate_for_coverage(
+    path: &str,
+    source: &str,
+    rails: bool,
+    version: Version,
+    collect_entries: bool,
+    select: impl FnOnce(&mut Vec<Mutation>) -> Result<()>,
+) -> Result<Vec<Mutation>> {
     let erb = path.ends_with(".erb");
     let compiled = erb
         .then(|| compile_erb(source))
@@ -166,7 +195,9 @@ pub fn generate_filtered(
         rails,
         context: rails::Context::default(),
         parents: vec![],
-        entries: vec![],
+        collect_entries: collect_entries && !erb,
+        history: vec![],
+        entry: None,
         counted: HashSet::new(),
         guarded: false,
         edits: vec![],
@@ -272,6 +303,12 @@ pub fn generate_filtered(
             {
                 m.ignored = (action == "disable").then(|| reason.trim().to_string());
             }
+        }
+    }
+    if !catalog.history.is_empty() {
+        let history: Arc<[Entry]> = catalog.history.into();
+        for edit in edits.iter_mut().filter(|m| m.entry.is_some()) {
+            edit.history = Some(Arc::clone(&history));
         }
     }
     select(&mut edits)?;
@@ -472,8 +509,9 @@ struct Catalog<'a, 'pr> {
     rails: bool,
     context: rails::Context<'pr>,
     parents: Vec<Node<'pr>>,
-    // Statements already started in the current method or block, outermost first.
-    entries: Vec<usize>,
+    collect_entries: bool,
+    history: Vec<Entry>,
+    entry: Option<usize>,
     // Lines already used by any statement in this method or block.
     counted: HashSet<usize>,
     guarded: bool,
@@ -603,7 +641,10 @@ fn literal(node: &Node) -> bool {
 
 impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
     fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        let outer = self.entries.len();
+        if !self.collect_entries {
+            return ruby_prism::visit_statements_node(self, node);
+        }
+        let outer = self.entry;
         // Ruby gives code before a trailing condition no counter of its own.
         // A lambda can still put an unrelated counter on that line.
         let guarded = self.guarded;
@@ -626,20 +667,26 @@ impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
             // the first one compiled fires. Another branch can own it.
             if !self.guarded
                 && let Some(line) = entry_line(self.code, &statement)
-                && (self.counted.insert(line) || self.entries.contains(&line))
+                && (self.counted.insert(line)
+                    || std::iter::successors(self.entry, |&i| self.history[i].previous)
+                        .any(|i| self.history[i].line == line))
             {
-                self.entries.push(line);
+                self.history.push(Entry {
+                    line,
+                    previous: self.entry,
+                });
+                self.entry = Some(self.history.len() - 1);
             }
-            let own = self.entries.len();
+            let own = self.entry;
             self.visit(&statement);
-            self.entries.truncate(own);
+            self.entry = own;
             // Reserve every line for later branches. An operand can carry the
             // counter when the statement itself has none.
             let span = statement.location();
             self.counted
                 .extend(span.start_line() as usize..=span.end_line() as usize);
         }
-        self.entries.truncate(outer);
+        self.entry = outer;
         self.guarded = guarded;
     }
     // These bodies run separately from the statement that creates them.
@@ -685,10 +732,10 @@ impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
             node,
             Node::DefNode { .. } | Node::LambdaNode { .. } | Node::BlockNode { .. }
         )
-        .then(|| std::mem::take(&mut self.entries));
+        .then(|| self.entry.take());
         self.rules(&node);
         if let Some(outer) = outer {
-            self.entries = outer;
+            self.entry = outer;
         }
         self.parents.push(node);
     }
@@ -707,11 +754,11 @@ impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
 
 impl Catalog<'_, '_> {
     fn separate(&mut self, visit: impl FnOnce(&mut Self)) {
-        let entries = std::mem::take(&mut self.entries);
+        let entry = self.entry.take();
         let counted = std::mem::take(&mut self.counted);
         let guarded = std::mem::take(&mut self.guarded);
         visit(self);
-        (self.entries, self.counted, self.guarded) = (entries, counted, guarded);
+        (self.entry, self.counted, self.guarded) = (entry, counted, guarded);
     }
     fn edit(&mut self, loc: Location, replacement: &str, operator: &str) {
         self.replace(
@@ -768,7 +815,8 @@ impl Catalog<'_, '_> {
             static_site,
             probe_span: None,
             array_entry,
-            entry_lines: self.entries.iter().rev().copied().collect(),
+            entry: self.entry,
+            history: None,
             default_definition_line,
             inline_branch: self.parents.iter().rev().any(|node| {
                 let loc = node.location();

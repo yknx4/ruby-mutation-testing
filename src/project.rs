@@ -1,5 +1,5 @@
 use crate::{
-    options::{DiffScope, Options, Static},
+    options::{CounterlessCoverage, CoverageMode, DiffScope, Options, Static},
     plugins,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -425,25 +425,35 @@ fn discover_sites(
             .into();
         let mut starts = vec![0];
         starts.extend(source.match_indices('\n').map(|(i, _)| i + 1));
-        let edits = mutate::generate_filtered(path, &source, o.rails, grammar, |edits| {
-            plugins::ignore(o, path, &source, edits)?;
-            if sources.iter().any(|p| p.range.is_some()) {
-                edits.retain(|m| {
-                    selected(
-                        &sources,
-                        path,
-                        coordinate(&source, &starts, m.start),
-                        coordinate(&source, &starts, m.end),
-                    )
-                });
-            }
-            for edit in edits {
-                if o.exclude.contains(&edit.operator) {
-                    edit.ignored = Some("Excluded operator".into())
+        let collect_entries = o.counterless_coverage == CounterlessCoverage::Enclosing
+            && o.coverage == CoverageMode::PerTest
+            && o.coverage_file.is_some();
+        let edits = mutate::generate_for_coverage(
+            path,
+            &source,
+            o.rails,
+            grammar,
+            collect_entries,
+            |edits| {
+                plugins::ignore(o, path, &source, edits)?;
+                if sources.iter().any(|p| p.range.is_some()) {
+                    edits.retain(|m| {
+                        selected(
+                            &sources,
+                            path,
+                            coordinate(&source, &starts, m.start),
+                            coordinate(&source, &starts, m.end),
+                        )
+                    });
                 }
-            }
-            Ok(())
-        })?;
+                for edit in edits {
+                    if o.exclude.contains(&edit.operator) {
+                        edit.ignored = Some("Excluded operator".into())
+                    }
+                }
+                Ok(())
+            },
+        )?;
         let path: Arc<str> = path.as_str().into();
         for mut edit in edits {
             let (line, col) = coordinate(&source, &starts, edit.start);

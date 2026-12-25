@@ -35,6 +35,39 @@ fn lambda_defaults_do_not_inherit_outer_array_contexts() {
     assert_eq!(addition.array_entry, None);
 }
 
+fn entry_edits(source: &str) -> Vec<Mutation> {
+    generate_for_coverage("entry.rb", source, false, Version::CRuby4_0, true, |_| {
+        Ok(())
+    })
+    .unwrap()
+}
+
+#[test]
+fn entry_lines_are_opt_in_and_shared_across_statements() {
+    let source = "def run(v)\n  first(v + 1)\n  second(v + 2)\nend\n";
+    let default = generate("entry.rb", source, false).unwrap();
+    assert!(
+        default
+            .iter()
+            .all(|m| m.history.is_none() && m.entry.is_none())
+    );
+    let edits = entry_edits(source);
+    let addition = |s: &str| {
+        edits
+            .iter()
+            .find(|m| m.start == source.find(s).unwrap() && m.replacement == "-")
+            .unwrap()
+    };
+    let first = addition("+ 1");
+    let second = addition("+ 2");
+    assert!(Arc::ptr_eq(
+        first.history.as_ref().unwrap(),
+        second.history.as_ref().unwrap()
+    ));
+    assert!(first.entry_lines().eq([2]));
+    assert!(second.entry_lines().eq([3, 2]));
+}
+
 #[test]
 fn entry_lines_always_run_before_the_edit() {
     let mut cases = vec![];
@@ -94,13 +127,17 @@ fn entry_lines_always_run_before_the_edit() {
         ),
     ] {
         let source = format!("def run\n{body}\nend\n");
-        let edits = generate("entry.rb", &source, false).unwrap();
+        let edits = entry_edits(&source);
         let start = source.find("+ 9").unwrap();
         let edit = edits
             .iter()
             .find(|m| m.start == start && m.replacement == "-")
             .unwrap_or_else(|| panic!("missing edit in {body}"));
-        cases.push(serde_json::json!([source, edit.entry_lines, counted]));
+        cases.push(serde_json::json!([
+            source,
+            edit.entry_lines().collect::<Vec<_>>(),
+            counted
+        ]));
     }
     let output = std::process::Command::new("ruby")
         .args([
@@ -151,7 +188,7 @@ fn entry_lines_stop_at_deferred_bodies() {
         "def f(cb = [\n  1,\n  v + 2\n])\n  cb\nend",
         "def f\n  own\n  each { |x = [\n    1,\n    v + 2]| x }\nend",
     ] {
-        let edits = generate("entry.rb", source, false).unwrap();
+        let edits = entry_edits(source);
         let start = source.find("+ 2").unwrap();
         let edit = edits
             .iter()
@@ -161,9 +198,9 @@ fn entry_lines_stop_at_deferred_bodies() {
             .matches('\n')
             .count();
         assert!(
-            !source.contains("own") || !edit.entry_lines.contains(&own),
+            !source.contains("own") || !edit.entry_lines().any(|line| line == own),
             "{source}: {:?}",
-            edit.entry_lines
+            edit.entry_lines().collect::<Vec<_>>()
         );
     }
 }
