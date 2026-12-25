@@ -162,8 +162,10 @@ async fn narrow(
     ))
 }
 
-fn test_identity(test: &Test) -> (&str, &str, &str, usize, &str) {
-    (&test.id, &test.name, &test.file, test.line, &test.status)
+// Descriptions can be generated during the example or contain changing values.
+// The scoped ID and location identify the example without them.
+fn test_identity(test: &Test) -> (&str, &str, usize, &str) {
+    (&test.id, &test.file, test.line, &test.status)
 }
 
 pub(crate) fn original(response: Response, allow_skips: bool) -> Result<Vec<Test>> {
@@ -902,14 +904,12 @@ async fn baseline(
         };
         let observed = outcomes(probe);
         if sharing {
-            let identities: HashMap<_, _> = tests
-                .iter()
-                .map(|t| (&t.id, (&t.file, t.line, &t.name)))
-                .collect();
+            let identities: HashMap<_, _> =
+                tests.iter().map(|t| (&t.id, (&t.file, t.line))).collect();
             ensure!(
                 probe
                     .iter()
-                    .all(|t| identities.get(&t.id) == Some(&(&t.file, t.line, &t.name))),
+                    .all(|t| identities.get(&t.id) == Some(&(&t.file, t.line))),
                 "Instrumented baseline changed test identities"
             );
         }

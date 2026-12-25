@@ -6188,6 +6188,96 @@ end
 }
 
 #[test]
+fn rspec_ci_reuse_ignores_descriptions_that_change_between_runs() -> Result<()> {
+    let dir = project(
+        "def total(own, shared)\n  own ||\n    shared + 1\nend\n",
+        "spec/one_spec.rb",
+        r#"require "age"
+RSpec.describe "one" do
+  it("adds shared fees") { expect(total(nil, 2)).to eq(3) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    // RSpec names a one-liner only after running it. A random name differs in
+    // discovery, CI and the disabled pass.
+    fs::write(
+        root.join("spec/two_spec.rb"),
+        r#"require "age"
+RSpec.describe "two" do
+  subject { total(1, 2) }
+  it { is_expected.to eq(1) }
+  it("runs as #{Random.new_seed}") { expect(total(nil, 1)).to eq(2) }
+end
+"#,
+    )?;
+    init_project(root)?;
+    let passes = tempfile::NamedTempFile::new()?;
+    let configure = |cmd| configure_rspec_ci(root, passes.path(), cmd, "1");
+    export_rspec_ci(
+        &|args| run_rspec_ci(configure(command(root, "ruby")?), args),
+        &["one", "two"],
+    )?;
+    let baseline = "reports/original.json";
+    let import = ["--ci-baseline", "coverage/rspec-baseline.json"];
+    for (args, reuse) in [
+        (&import[..], "reuse=ci"),
+        (
+            &[&["--prepare-baseline", baseline][..], &import].concat(),
+            "reuse=ci",
+        ),
+        (&["--baseline-file", baseline], "reuse=shared"),
+        // Sharing also compares the disabled pass with the original examples.
+        (
+            &[
+                &[
+                    "--share-instrumentation",
+                    "--prepare-baseline",
+                    "reports/common.json",
+                ][..],
+                &import,
+            ]
+            .concat(),
+            "instrumentation=verified",
+        ),
+        (
+            &[
+                "--share-instrumentation",
+                "--baseline-file",
+                "reports/common.json",
+            ],
+            "instrumentation=shared",
+        ),
+    ] {
+        let output = configure(cli(root)?)
+            .args([
+                "run",
+                "--mutate",
+                "lib/age.rb:3",
+                "--exclude",
+                "MethodBody",
+                "--coverage-file",
+                "coverage/coverage.json",
+                "--coverage-manifest",
+                "coverage/coverage-manifest.json",
+                "--exclude-tag",
+                "slow",
+                "--reporters",
+                "progress-compact,json",
+                "--concurrency",
+                "1",
+                "--shard",
+                "1/1",
+            ])
+            .args(args)
+            .output()?;
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && log.contains(reuse), "{log}");
+    }
+    Ok(())
+}
+
+#[test]
 fn rspec_workers_supply_only_the_original_baseline() -> Result<()> {
     let dir = project(
         "def boot(v)\n  v + 1 if v.positive?\nend\ndef prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n  ]\nend\ndef late_boot(v)\n  v + 2\nend\n",

@@ -217,7 +217,8 @@ pub fn environment(resources: &[String], slot: u32, total: Option<u32>) -> Resul
 }
 
 // Use the current runner's filtered identities and order. SimpleCov locations
-// alone cannot distinguish multiple consumers of a shared definition.
+// alone cannot distinguish multiple consumers of a shared definition. RSpec
+// may only generate a description while the example runs, so ignore names.
 fn selected(discovery: Vec<Test>, mut recorded: HashMap<String, Test>) -> Result<Vec<Test>> {
     ensure!(discovery.len() == recorded.len(), "selection");
     let mut tests = Vec::with_capacity(discovery.len());
@@ -226,7 +227,6 @@ fn selected(discovery: Vec<Test>, mut recorded: HashMap<String, Test>) -> Result
         ensure!(
             saved.file == test.file
                 && saved.line == test.line
-                && saved.name == test.name
                 && (test.status == "excluded") == (saved.status == "excluded"),
             "selection"
         );
