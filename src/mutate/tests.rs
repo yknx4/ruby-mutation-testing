@@ -36,6 +36,139 @@ fn lambda_defaults_do_not_inherit_outer_array_contexts() {
 }
 
 #[test]
+fn entry_lines_always_run_before_the_edit() {
+    let mut cases = vec![];
+    // Every body evaluates `site + 9`. None calls the lambdas or `idle` blocks.
+    for (body, counted) in [
+        ("own ||\n  site + 9", true),
+        ("x = [\n  own,\n  site + 9\n]", true),
+        ("{\n  a: own,\n  b: site + 9\n}", true),
+        ("[-> { 2 },\n  site + 9]", false),
+        ("[own,\n  site + 9].first", true),
+        ("nil || -> { 2 } &&\n  site + 9", false),
+        ("idle { 2 }\n  .then(\n    site + 9\n  )", true),
+        ("own\n[\n  1,\n  site + 9\n]", true),
+        ("echo(-> { 2 },\n  own,\n  site + 9\n) if own.nil?", true),
+        ("echo(-> { 2 }, own,\n  site + 9) unless own", false),
+        (
+            "begin\n  echo(1,\n    site + 9)\nend while -> { 2 }.nil?",
+            false,
+        ),
+        (
+            "begin\n  raise\nrescue StandardError\n  echo(1,\n    site + 9)\nend",
+            true,
+        ),
+        ("[1].each do\n  echo(1,\n    site + 9)\nend", true),
+        ("own\n[\n  -> { 2 },\n  site + 9\n]", true),
+        ("[\n  -> { 2 },\n  site + 9\n]", false),
+        ("own ? [\n  -> { 2 },\n  site + 9\n] : 1", true),
+        ("own ? 1 : echo(-> { 2 },\n  site + 9)", true),
+        ("echo(-> { 2 },\n  site + 9) while own.nil?", false),
+        ("(echo(-> { 2 },\n  site + 9\n) if own.nil?)", true),
+        ("x = (echo(-> { 2 },\n  site + 9\n) unless own)", true),
+        ("own.nil? && echo(idle { 2 },\n  site + 9)", true),
+        (
+            "x = begin\n  own\n  { a: -> { 2 },\n    b: site + 9 }\nend",
+            true,
+        ),
+        ("return [-> { 2 },\n  site + 9]", false),
+        ("[(site + 9), -> { 2 }]\n  .first unless echo(\n  1)", false),
+        ("own ? -> { 2 } : echo(1,\n  site + 9)", true),
+        ("own.nil? ? (own ?\n  1 : (site + 9)) : 2", true),
+        ("\"#{echo(-> { 2 },\n  site + 9)}\"", true),
+        (
+            "case own\nwhen nil then echo(-> { 2 },\n  site + 9)\nend",
+            true,
+        ),
+        ("echo(-> { 2 },\n  site + 9) rescue 1", true),
+        (
+            "begin\n  own\nensure\n  echo(-> { 2 },\n    site + 9)\nend",
+            true,
+        ),
+        ("@x ||= echo(-> { 2 },\n  site + 9)", true),
+        ("a, b = -> { 2 },\n  site + 9", false),
+        ("echo(*[-> { 2 }],\n  **{ a: site + 9 })", true),
+        (
+            "if own\n  1\nelsif idle { 2 } ||\n    site + 9\n  3\nend",
+            true,
+        ),
+    ] {
+        let source = format!("def run\n{body}\nend\n");
+        let edits = generate("entry.rb", &source, false).unwrap();
+        let start = source.find("+ 9").unwrap();
+        let edit = edits
+            .iter()
+            .find(|m| m.start == start && m.replacement == "-")
+            .unwrap_or_else(|| panic!("missing edit in {body}"));
+        cases.push(serde_json::json!([source, edit.entry_lines, counted]));
+    }
+    let output = std::process::Command::new("ruby")
+        .args([
+            "-W0",
+            "-rcoverage",
+            "-rjson",
+            "-rtempfile",
+            "-e",
+            r##"
+def own = nil
+def idle = self
+def echo(*) = nil
+def site = (throw :site, Coverage.peek_result[$path][:lines])
+JSON.parse(ARGV[0]).each do |source, lines, counted|
+  Tempfile.create(["entry", ".rb"]) do |file|
+    file.write(source)
+    file.close
+    $path = file.path
+    Coverage.start(lines: true)
+    load $path
+    before = Coverage.peek_result[$path][:lines]
+    after = catch(:site) { run; nil }
+    # Some samples only check that a skipped expression adds no false entry.
+    after ||= Coverage.peek_result[$path][:lines]
+    numeric = lines.select { |line| after[line - 1] }
+    missed = numeric.reject { |line| after[line - 1] > before[line - 1] }
+    abort "#{lines} missed #{missed} in\n#{source}#{after}" if missed.any?
+    abort "#{lines} has no counter in\n#{source}#{after}" if counted && numeric.empty?
+    Coverage.result
+  end
+end
+"##,
+        ])
+        .arg(serde_json::Value::from(cases).to_string())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn entry_lines_stop_at_deferred_bodies() {
+    for source in [
+        "def f\n  own\n  -> { [\n    1,\n    v + 2\n  ] }\nend",
+        "def f(cb = [\n  1,\n  v + 2\n])\n  cb\nend",
+        "def f\n  own\n  each { |x = [\n    1,\n    v + 2]| x }\nend",
+    ] {
+        let edits = generate("entry.rb", source, false).unwrap();
+        let start = source.find("+ 2").unwrap();
+        let edit = edits
+            .iter()
+            .find(|m| m.start == start && m.replacement == "-")
+            .unwrap();
+        let own = 1 + source[..source.find("own").unwrap_or(0)]
+            .matches('\n')
+            .count();
+        assert!(
+            !source.contains("own") || !edit.entry_lines.contains(&own),
+            "{source}: {:?}",
+            edit.entry_lines
+        );
+    }
+}
+
+#[test]
 fn heredoc_probes_require_a_single_plain_literal() {
     for (body, expected) in [
         ("<<TEXT\nabc\nTEXT", 1),

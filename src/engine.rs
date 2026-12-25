@@ -1,7 +1,9 @@
 use crate::{
     baseline::instrumented::{Plan, Verified, take_outside},
     document,
-    options::{CoverageMode, IgnoredCoverage, Level, Options, Preload, Static},
+    options::{
+        CounterlessCoverage, CoverageMode, IgnoredCoverage, Level, Options, Preload, Static,
+    },
     plugins,
     process::{Response, Worker},
     project::{Project, Site},
@@ -36,7 +38,36 @@ fn probe_default(o: &Options, site: &Site) -> bool {
         && site.edit.default_definition_line == Some(site.line)
 }
 
-fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
+// Any test reaching this expression must first reach the enclosing statement.
+// None keeps the full suite when no counter names every such test.
+fn enclosing(o: &Options, c: &Coverage, site: &Site) -> Result<Option<Vec<String>>> {
+    if o.counterless_coverage != CounterlessCoverage::Enclosing
+        || site.edit.static_site
+        || !site.path.ends_with(".rb")
+        || !c.counterless(&site.path, site.line, site.end_line)
+    {
+        return Ok(None);
+    }
+    for &line in &site.edit.entry_lines {
+        if let Some(contexts) = c.candidates(&site.path, line)? {
+            let attributed = if contexts.is_empty() {
+                // Hits without a test come from boot or suite setup.
+                c.unreached(&site.path, line)
+            } else {
+                contexts.iter().all(|key| key != "*" && key != "<static>")
+            };
+            return Ok(attributed.then_some(contexts));
+        }
+    }
+    Ok(None)
+}
+
+// The remaining expressions without a counter need every configured test.
+fn unlocated(o: &Options, c: &Coverage, site: &Site) -> Result<bool> {
+    Ok(c.counterless(&site.path, site.line, site.end_line) && enclosing(o, c, site)?.is_none())
+}
+
+fn keys(o: &Options, c: &Coverage, site: &Site) -> Result<Vec<String>> {
     let mut keys = BTreeSet::new();
     let mut any = false;
     for line in site.line..=site.end_line {
@@ -54,6 +85,9 @@ fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
         site.path,
         site.line
     );
+    if let Some(contexts) = enclosing(o, c, site)? {
+        return Ok(contexts);
+    }
     // An enclosing hit selects candidates, not a verdict. Leave these sites
     // pending for the disabled-switch baseline, even when the entry has no hits.
     if let Some(line) = site.edit.array_entry
@@ -90,7 +124,7 @@ async fn narrow(
             Some("original full suite (ignored coverage fallback)")
         } else if probe_default(o, site) {
             Some("original full suite (parameter default)")
-        } else if coverage.counterless(&site.path, site.line, site.end_line) {
+        } else if unlocated(o, coverage, site)? {
             Some("original full suite (counterless expression)")
         } else {
             None
@@ -98,7 +132,7 @@ async fn narrow(
         if let Some(reason) = reason {
             return Ok((project.tests.clone(), reason));
         }
-        for key in keys(coverage, site)? {
+        for key in keys(o, coverage, site)? {
             let reason = match key.as_str() {
                 "<static>" => "original full suite (static coverage)",
                 "*" => "original full suite (unscoped coverage)",
@@ -288,14 +322,14 @@ fn costs(
         } else if site.edit.static_site
             || probe_default(o, site)
             || ignored_fallback(o, coverage, site)
-            || coverage.counterless(&site.path, site.line, site.end_line)
+            || unlocated(o, coverage, site)?
             || (site.line..=site.end_line).any(|line| original.startup.reached(&site.path, line))
         {
             full
         } else {
             let mut selected = HashSet::new();
             let mut sum = 0;
-            for key in keys(coverage, site)? {
+            for key in keys(o, coverage, site)? {
                 let Some(tests) = contexts.get(&key) else {
                     sum = full;
                     break;
@@ -519,7 +553,7 @@ async fn baseline(
                 && !site.edit.static_site
                 && !ignored_fallback(o, c, site)
             {
-                index.validate(&keys(c, site)?)?;
+                index.validate(&keys(o, c, site)?)?;
             }
             site.status("NoCoverage", "No eligible tests reached this line");
             site.record["coveredBy"] = json!([]);
@@ -592,6 +626,7 @@ async fn baseline(
     let mut file_tests = HashMap::new();
     let mut uncertain = BTreeSet::new();
     let mut needs_probe = BTreeSet::new();
+    let mut enclosed = vec![];
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let sharing = verified.is_some() || o.prepare_baseline.is_some();
     let keep_sources = sharing || direct && verify_startup;
@@ -628,7 +663,10 @@ async fn baseline(
                 if probe {
                     needs_probe.insert(site.index);
                 }
-                let contexts = keys(c, site)?;
+                if narrowed && enclosing(o, c, site)?.is_some() {
+                    enclosed.push(site.index);
+                }
+                let contexts = keys(o, c, site)?;
                 if contexts.iter().any(|s| s == "<static>") {
                     // A method definition and its body can occupy one line. A
                     // load-time line hit alone cannot tell which expression ran.
@@ -1157,6 +1195,16 @@ async fn baseline(
                     .is_some_and(|ids| minitest || ids.len() == count)
             {
                 site.file_scope = Some(scope.clone());
+            }
+        }
+    }
+    // SimpleCov credits a group hook to the preceding example, so this
+    // selection can miss a test. Do not present a survivor as fully verified.
+    if !unscoped {
+        for index in enclosed {
+            let record = &mut project.sites[index].record;
+            if record["status"] == "Pending" && record.get("coverageReason").is_none() {
+                record["coverageReason"] = json!("Tests selected from the enclosing statement");
             }
         }
     }

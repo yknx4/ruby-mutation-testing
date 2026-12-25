@@ -28,7 +28,8 @@ fn stderr_line(mut line: String) -> std::io::Result<()> {
 fn report_config(o: &Options) -> Value {
     json!({"runner":o.runner,"rails":o.rails,"coverage":o.coverage,"commit":o.commit,
         "mutate":o.mutate,"ignore":o.ignore,"exclude":o.exclude,
-        "ignoredCoverage":o.ignored_coverage,"pr":o.pr,"diffScope":o.diff_scope})
+        "ignoredCoverage":o.ignored_coverage,
+        "counterlessCoverage":o.counterless_coverage,"pr":o.pr,"diffScope":o.diff_scope})
 }
 
 fn document(o: &Options, sites: &[Site], tests: &[Test]) -> Value {

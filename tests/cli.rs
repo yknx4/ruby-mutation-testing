@@ -6188,6 +6188,115 @@ end
 }
 
 #[test]
+fn enclosing_statement_selects_tests_for_counterless_lines() -> Result<()> {
+    let dir = project(
+        "def total(own, shared)\n  own ||\n    shared + 1\nend\ndef fees(v)\n  audit = v\n  [\n    1,\n    audit + 2,\n  ]\nend\ndef unused(v)\n  v ||\n    v + 3\nend\n",
+        "spec/one_spec.rb",
+        r#"require "age"
+RSpec.describe "one" do
+  it("skips shared fees") { expect(total(5, 2)).to eq(5) }
+  it("adds shared fees") { expect(total(nil, 2)).to eq(3) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/two_spec.rb"),
+        r#"require "age"
+RSpec.describe "two" do
+  it("lists fees") { expect(fees(1)).to include(3) }
+  5.times { |n| it("is unrelated #{n}") { expect(n).to be >= 0 } }
+end
+"#,
+    )?;
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let shared = [
+        "--exclude",
+        "MethodBody,ArrayDeclaration",
+        "--static",
+        "ignore",
+        "--coverage-file",
+        "coverage/coverage.json",
+    ];
+    let enclosing = ["--counterless-coverage", "enclosing"];
+    for (line, args, selected) in [
+        ("3", &[][..], "original full suite (counterless expression)"),
+        ("3", &enclosing, "original (imported locations)"),
+        ("9", &enclosing, "original (imported locations)"),
+    ] {
+        let target = format!("lib/age.rb:{line}");
+        let output = run(
+            root,
+            &[
+                &["run", "--dry-run-only", "--mutate", &target][..],
+                &shared,
+                args,
+            ]
+            .concat(),
+        )?;
+        let log = String::from_utf8(output.stderr)?;
+        assert!(log.contains(selected), "{line} {args:?}: {log}");
+    }
+    // An uncovered statement must not widen the selection of covered sites.
+    let cases = mutants(
+        root,
+        &[
+            &["--mutate", "lib/age.rb:3,lib/age.rb:9,lib/age.rb:14"][..],
+            &shared,
+            &enclosing,
+        ]
+        .concat(),
+    )?;
+    for (line, status, tests) in [
+        (
+            3,
+            "Killed",
+            serde_json::json!(["rspec:spec/one_spec.rb[1:2]"]),
+        ),
+        (
+            9,
+            "Killed",
+            serde_json::json!(["rspec:spec/two_spec.rb[1:1]"]),
+        ),
+        (14, "NoCoverage", serde_json::json!([])),
+    ] {
+        let edit = cases
+            .iter()
+            .find(|m| m["location"]["start"]["line"] == line && m["replacement"] == "-")
+            .context("missing addition")?;
+        assert_eq!(edit["status"], status, "{edit}");
+        assert_eq!(edit["coveredBy"], tests, "{edit}");
+        if status == "Killed" {
+            assert_eq!(
+                edit["coverageReason"],
+                "Tests selected from the enclosing statement"
+            );
+        }
+    }
+    // Without any counter in the method there is no safe candidate.
+    let file = "coverage/coverage.json";
+    let mut data: Value = serde_json::from_slice(&fs::read(root.join(file))?)?;
+    data["coverage"][SOURCE]["lines"][1] = Value::Null;
+    fs::write(root.join(file), data.to_string())?;
+    let output = run(
+        root,
+        &[
+            &["run", "--dry-run-only", "--mutate", "lib/age.rb:3"][..],
+            &shared,
+            &enclosing,
+        ]
+        .concat(),
+    )?;
+    let log = String::from_utf8(output.stderr)?;
+    assert!(
+        log.contains("original full suite (counterless expression)"),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[test]
 fn rspec_ci_reuse_ignores_descriptions_that_change_between_runs() -> Result<()> {
     let dir = project(
         "def total(own, shared)\n  own ||\n    shared + 1\nend\n",

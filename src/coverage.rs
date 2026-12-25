@@ -362,6 +362,13 @@ impl Coverage {
             .is_some_and(|lines| !lines.is_empty() && lines.iter().all(serde_json::Value::is_null))
     }
 
+    pub fn unreached(&self, path: &str, line: usize) -> bool {
+        self.coverage
+            .get(path)
+            .and_then(|file| file.lines.get(line.checked_sub(1)?))
+            .is_some_and(|count| count.as_u64() == Some(0))
+    }
+
     pub fn ignored(&self, path: &str, start: usize, end: usize) -> bool {
         self.coverage
             .get(path)

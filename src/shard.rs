@@ -101,6 +101,7 @@ fn inputs(o: &Options, p: &Project) -> Result<(String, Option<String>, String)> 
         o.exclude_tag,
         o.coverage,
         o.ignored_coverage,
+        o.counterless_coverage,
         o.static_policy,
         o.pr,
         o.diff_scope,

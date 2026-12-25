@@ -21,6 +21,12 @@ pub enum IgnoredCoverage {
     Fallback,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CounterlessCoverage {
+    Full,
+    Enclosing,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiffScope {
     Lines,
@@ -98,6 +104,9 @@ pub struct Options {
     /// Select tests conservatively for explicitly ignored SimpleCov lines
     #[arg(long, value_enum, default_value = "strict")]
     pub ignored_coverage: IgnoredCoverage,
+    /// Select tests for lines without a Ruby counter from the full suite or the enclosing statement
+    #[arg(long, value_enum, default_value = "full")]
+    pub counterless_coverage: CounterlessCoverage,
     /// Reuse public SimpleCov coverage.json for the exact tested commit
     #[arg(long)]
     pub coverage_file: Option<PathBuf>,

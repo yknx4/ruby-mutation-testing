@@ -81,6 +81,7 @@ fn fingerprint(
         o.exclude_tag,
         o.coverage,
         o.ignored_coverage,
+        o.counterless_coverage,
         o.static_policy,
         o.preload,
         o.no_bail,

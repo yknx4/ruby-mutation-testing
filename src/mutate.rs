@@ -23,6 +23,10 @@ pub struct Mutation {
     pub static_site: bool,
     #[serde(skip)]
     pub array_entry: Option<usize>,
+    /// Lines Ruby reaches before this edit in the same method or block,
+    /// nearest first. A later counter could be skipped or belong to a callback.
+    #[serde(skip)]
+    pub entry_lines: Vec<usize>,
     #[serde(skip)]
     pub default_definition_line: Option<usize>,
     #[serde(skip)]
@@ -162,6 +166,9 @@ pub fn generate_filtered(
         rails,
         context: rails::Context::default(),
         parents: vec![],
+        entries: vec![],
+        counted: HashSet::new(),
+        guarded: false,
         edits: vec![],
         leading_calls: vec![],
         guards: vec![],
@@ -465,6 +472,11 @@ struct Catalog<'a, 'pr> {
     rails: bool,
     context: rails::Context<'pr>,
     parents: Vec<Node<'pr>>,
+    // Statements already started in the current method or block, outermost first.
+    entries: Vec<usize>,
+    // Lines already used by any statement in this method or block.
+    counted: HashSet<usize>,
+    guarded: bool,
     edits: Vec<Mutation>,
     // Outer span, leading call length in compiled Ruby bytes and equivalent replacement.
     leading_calls: Vec<(usize, usize, usize, &'static str)>,
@@ -474,7 +486,172 @@ struct Catalog<'a, 'pr> {
     keyword_values: HashSet<(usize, usize)>,
 }
 
+// MRI puts a statement's line counter on its first instruction. Find the line
+// evaluated first, which can differ from the first line in the source. Return
+// None for unlisted syntax so that its tests are never narrowed by a guess.
+fn entry_line(code: &str, node: &Node) -> Option<usize> {
+    let own = Some(node.location().start_line() as usize);
+    match node {
+        Node::ParenthesesNode { .. } => entry_line(code, &node.as_parentheses_node()?.body()?),
+        Node::BeginNode { .. } => entry_line(code, &node.as_begin_node()?.statements()?.as_node()),
+        Node::StatementsNode { .. } => {
+            entry_line(code, &node.as_statements_node()?.body().iter().next()?)
+        }
+        Node::IfNode { .. } => {
+            let node = node.as_if_node()?;
+            predicate_line(code, &node.predicate(), node.statements())
+        }
+        Node::UnlessNode { .. } => {
+            let node = node.as_unless_node()?;
+            predicate_line(code, &node.predicate(), node.statements())
+        }
+        Node::CaseNode { .. } => condition(code, &node.as_case_node()?.predicate()?),
+        Node::AndNode { .. } => condition(code, &node.as_and_node()?.left()),
+        Node::OrNode { .. } => condition(code, &node.as_or_node()?.left()),
+        Node::RescueModifierNode { .. } => {
+            entry_line(code, &node.as_rescue_modifier_node()?.expression())
+        }
+        Node::LocalVariableWriteNode { .. } => {
+            entry_line(code, &node.as_local_variable_write_node()?.value())
+        }
+        Node::InstanceVariableWriteNode { .. } => {
+            entry_line(code, &node.as_instance_variable_write_node()?.value())
+        }
+        Node::ReturnNode { .. } => match node.as_return_node()?.arguments() {
+            Some(arguments) => entry_line(code, &arguments.arguments().iter().next()?),
+            None => own,
+        },
+        Node::ArrayNode { .. } => match node.as_array_node()?.elements().iter().next() {
+            Some(first) if !literal(&first) => entry_line(code, &first),
+            _ => own,
+        },
+        Node::HashNode { .. } => match node.as_hash_node()?.elements().iter().next() {
+            Some(pair) => {
+                let pair = pair.as_assoc_node()?;
+                if !literal(&pair.key()) {
+                    None
+                } else if literal(&pair.value()) {
+                    own
+                } else {
+                    entry_line(code, &pair.value())
+                }
+            }
+            None => own,
+        },
+        Node::CallNode { .. } => match node.as_call_node()?.receiver() {
+            Some(receiver) => entry_line(code, &receiver),
+            None => own,
+        },
+        Node::LocalVariableReadNode { .. }
+        | Node::InstanceVariableReadNode { .. }
+        | Node::InstanceVariableOrWriteNode { .. }
+        | Node::ConstantReadNode { .. }
+        | Node::ConstantPathNode { .. }
+        | Node::SelfNode { .. } => own,
+        _ => None,
+    }
+}
+
+// Ruby may remove a literal condition together with its line counter.
+fn condition(code: &str, node: &Node) -> Option<usize> {
+    if let Some(group) = node.as_parentheses_node() {
+        return condition(code, &group.body()?);
+    }
+    if let Some(group) = node.as_statements_node() {
+        return condition(code, &group.body().iter().next()?);
+    }
+    let removable = literal(node) || matches!(node, Node::ArrayNode { .. } | Node::HashNode { .. });
+    (!removable).then(|| entry_line(code, node))?
+}
+
+// A trailing condition runs before the code it guards but shares counters on
+// the same line. Accept it only after that code's closing delimiters.
+fn predicate_line(
+    code: &str,
+    predicate: &Node,
+    body: Option<ruby_prism::StatementsNode>,
+) -> Option<usize> {
+    let line = condition(code, predicate)?;
+    if let Some(body) = body.map(|body| body.location())
+        && body.start() < predicate.location().start()
+    {
+        let end = body.end() as usize;
+        let start = code[..end].rfind('\n').map_or(0, |newline| newline + 1);
+        let closers = code[start..end].trim();
+        if line != predicate.location().start_line() as usize
+            || start <= body.start() as usize
+            || !(closers == "end" || closers.bytes().all(|c| b")]}".contains(&c)))
+        {
+            return None;
+        }
+    }
+    Some(line)
+}
+
+fn literal(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::NilNode { .. }
+            | Node::TrueNode { .. }
+            | Node::FalseNode { .. }
+            | Node::IntegerNode { .. }
+            | Node::FloatNode { .. }
+            | Node::StringNode { .. }
+            | Node::SymbolNode { .. }
+    )
+}
+
 impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
+    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
+        let outer = self.entries.len();
+        // Ruby gives code before a trailing condition no counter of its own.
+        // A lambda can still put an unrelated counter on that line.
+        let guarded = self.guarded;
+        self.guarded |= self.parents.last().is_some_and(|parent| {
+            let predicate = if let Some(parent) = parent.as_if_node() {
+                parent.predicate()
+            } else if let Some(parent) = parent.as_unless_node() {
+                parent.predicate()
+            } else if let Some(parent) = parent.as_while_node() {
+                parent.predicate()
+            } else if let Some(parent) = parent.as_until_node() {
+                parent.predicate()
+            } else {
+                return false;
+            };
+            node.location().start() < predicate.location().start()
+        });
+        for statement in node.body().iter() {
+            // Statements sharing a line also share its counter, which only
+            // the first one compiled fires. Another branch can own it.
+            if !self.guarded
+                && let Some(line) = entry_line(self.code, &statement)
+                && (self.counted.insert(line) || self.entries.contains(&line))
+            {
+                self.entries.push(line);
+            }
+            let own = self.entries.len();
+            self.visit(&statement);
+            self.entries.truncate(own);
+            // Reserve every line for later branches. An operand can carry the
+            // counter when the statement itself has none.
+            let span = statement.location();
+            self.counted
+                .extend(span.start_line() as usize..=span.end_line() as usize);
+        }
+        self.entries.truncate(outer);
+        self.guarded = guarded;
+    }
+    // These bodies run separately from the statement that creates them.
+    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+        self.separate(|visitor| ruby_prism::visit_def_node(visitor, node));
+    }
+    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+        self.separate(|visitor| ruby_prism::visit_lambda_node(visitor, node));
+    }
+    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+        self.separate(|visitor| ruby_prism::visit_block_node(visitor, node));
+    }
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         // Module paths are dependency declarations, not string data.
         if dependency(node) {
@@ -503,7 +680,16 @@ impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
         if self.rails {
             self.context.enter(&node, self.path);
         }
+        // Edits to a whole body are generated before entering its scope.
+        let outer = matches!(
+            node,
+            Node::DefNode { .. } | Node::LambdaNode { .. } | Node::BlockNode { .. }
+        )
+        .then(|| std::mem::take(&mut self.entries));
         self.rules(&node);
+        if let Some(outer) = outer {
+            self.entries = outer;
+        }
         self.parents.push(node);
     }
     fn visit_branch_node_leave(&mut self) {
@@ -520,6 +706,13 @@ impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
 }
 
 impl Catalog<'_, '_> {
+    fn separate(&mut self, visit: impl FnOnce(&mut Self)) {
+        let entries = std::mem::take(&mut self.entries);
+        let counted = std::mem::take(&mut self.counted);
+        let guarded = std::mem::take(&mut self.guarded);
+        visit(self);
+        (self.entries, self.counted, self.guarded) = (entries, counted, guarded);
+    }
     fn edit(&mut self, loc: Location, replacement: &str, operator: &str) {
         self.replace(
             loc.start() as usize,
@@ -575,6 +768,7 @@ impl Catalog<'_, '_> {
             static_site,
             probe_span: None,
             array_entry,
+            entry_lines: self.entries.iter().rev().copied().collect(),
             default_definition_line,
             inline_branch: self.parents.iter().rev().any(|node| {
                 let loc = node.location();
