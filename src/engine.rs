@@ -48,7 +48,7 @@ fn enclosing(o: &Options, c: &Coverage, site: &Site) -> Result<Option<Vec<String
     {
         return Ok(None);
     }
-    for &line in &site.edit.entry_lines {
+    for line in site.edit.entry_lines() {
         if let Some(contexts) = c.candidates(&site.path, line)? {
             let attributed = if contexts.is_empty() {
                 // Hits without a test come from boot or suite setup.
