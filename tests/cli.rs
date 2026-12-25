@@ -6267,12 +6267,10 @@ end
             .context("missing addition")?;
         assert_eq!(edit["status"], status, "{edit}");
         assert_eq!(edit["coveredBy"], tests, "{edit}");
-        if status == "Killed" {
-            assert_eq!(
-                edit["coverageReason"],
-                "Tests selected from the enclosing statement"
-            );
-        }
+        assert_eq!(
+            edit["coverageReason"], "Tests selected from the enclosing statement",
+            "{edit}"
+        );
     }
     // Without any counter in the method there is no safe candidate.
     let file = "coverage/coverage.json";
@@ -6382,6 +6380,7 @@ end
             .output()?;
         let log = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success() && log.contains(reuse), "{log}");
+        assert!(!log.contains("reuse=local"), "{log}");
     }
     Ok(())
 }
