@@ -25,6 +25,8 @@ use std::{
 };
 use tokio::{sync::mpsc, task::JoinSet};
 
+const ENCLOSING_REASON: &str = "Tests selected from the enclosing statement";
+
 fn ignored_fallback(o: &Options, c: &Coverage, site: &Site) -> bool {
     o.ignored_coverage == IgnoredCoverage::Fallback
         && c.ignored(&site.path, site.line, site.end_line)
@@ -97,6 +99,15 @@ fn keys(o: &Options, c: &Coverage, site: &Site) -> Result<Vec<String>> {
         return Ok(contexts);
     }
     Ok(vec!["*".into()])
+}
+
+// A numeric zero proves that no example or boot code in the import reached the
+// line. Every other selection still needs a baseline to classify the edit.
+fn unhit(o: &Options, c: &Coverage, site: &Site) -> Result<bool> {
+    Ok(!site.edit.static_site
+        && !ignored_fallback(o, c, site)
+        && !probe_default(o, site)
+        && keys(o, c, site)?.is_empty())
 }
 
 pub(crate) fn rspec_path(id: &str) -> Option<&str> {
@@ -425,6 +436,35 @@ async fn baseline(
         (workspace, worker)
     };
     let checks = prepare(o, &mut worker).await?;
+    // Without a covered edit there is no test to select. Narrowing would fall
+    // back to the full suite only to report the same result.
+    if !o.dry_run_only
+        && o.prepare_baseline.is_none()
+        && let Some(c) = &imported
+    {
+        let mut uncovered = project.sites.iter().any(Site::pending);
+        for site in project.sites.iter().filter(|s| s.pending()) {
+            // The shared original run can record a boot hit the import missed.
+            let booted = saved.as_ref().is_some_and(|original| {
+                (site.line..=site.end_line).any(|line| original.startup.reached(&site.path, line))
+            });
+            if booted || !unhit(o, c, site)? {
+                uncovered = false;
+                break;
+            }
+        }
+        if uncovered {
+            for site in project.sites.iter_mut().filter(|s| s.pending()) {
+                if enclosing(o, c, site)?.is_some() {
+                    site.record["coverageReason"] = json!(ENCLOSING_REASON);
+                }
+                site.status("NoCoverage", "No tests reached this line");
+                site.record["coveredBy"] = json!([]);
+            }
+            crate::baseline::log(o, "skipped reason=no-covered-mutations")?;
+            return Ok(Baseline::default());
+        }
+    }
     // Both probes still measure startup and branches. Only a local baseline
     // needs to collect the per-test map used for selection.
     let track_tests = imported.is_none();
@@ -443,8 +483,7 @@ async fn baseline(
     {
         for site in project.sites.iter_mut().filter(|s| s.pending()) {
             if enclosing(o, c, site)?.is_some() {
-                site.record["coverageReason"] =
-                    json!("Tests selected from the enclosing statement");
+                site.record["coverageReason"] = json!(ENCLOSING_REASON);
             }
         }
     }
