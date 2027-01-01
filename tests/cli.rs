@@ -6188,6 +6188,133 @@ end
 }
 
 #[test]
+fn uncovered_mutations_are_classified_without_running_the_suite() -> Result<()> {
+    let dir = project(
+        "def total(v)\n  v + 1\nend\ndef unused(v)\n  v + 2\nend\ndef fees(v = 3)\n  v\nend\n",
+        "spec/total_spec.rb",
+        r#"require "age"
+RSpec.describe "total" do
+  it("adds") { expect(total(1)).to eq(2) }
+  it("charges") { expect(fees(1)).to eq(1) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let run = |args: &[&str]| -> Result<Output> {
+        let output = cli(root)?
+            .env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", "1")
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output)
+    };
+    let report = |target: &str, args: &[&str]| -> Result<(String, Value)> {
+        let output = run(&[
+            &[
+                "run",
+                "--reporters",
+                "progress-compact,json",
+                "--coverage-file",
+                "coverage/coverage.json",
+                "--mutate",
+                target,
+            ][..],
+            args,
+        ]
+        .concat())?;
+        let report = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+        Ok((String::from_utf8(output.stderr)?, report))
+    };
+    let statuses = |report: &Value, line: u64| -> Vec<String> {
+        report["files"][SOURCE]["mutants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["location"]["start"]["line"] == line)
+            .map(|m| m["status"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+
+    let (log, uncovered) = report("lib/age.rb:5", &[])?;
+    assert!(log.contains("skipped reason=no-covered-mutations"), "{log}");
+    assert_eq!(uncovered["testFiles"], serde_json::json!({}), "{uncovered}");
+    let found = statuses(&uncovered, 5);
+    assert!(
+        !found.is_empty() && found.iter().all(|s| s == "NoCoverage"),
+        "{uncovered}"
+    );
+
+    // Covered neighbours and parameter defaults still need a baseline.
+    let (_, mixed) = report("lib/age.rb:2,lib/age.rb:5", &[])?;
+    assert_eq!(statuses(&mixed, 5), found);
+    assert!(
+        statuses(&mixed, 2).contains(&"Killed".to_owned()),
+        "{mixed}"
+    );
+    let (_, defaults) = report("lib/age.rb:5,lib/age.rb:7", &["--static", "ignore"])?;
+    assert_ne!(defaults["testFiles"], serde_json::json!({}), "{defaults}");
+
+    // One more shard than covered edits leaves a shard with only uncovered ones.
+    let count = statuses(&mixed, 2).len() + 1;
+    let baseline = "reports/original.json";
+    let target = "lib/age.rb:2,lib/age.rb:5";
+    run(&[
+        "run",
+        "--coverage-file",
+        "coverage/coverage.json",
+        "--mutate",
+        target,
+        "--shard",
+        &format!("1/{count}"),
+        "--prepare-baseline",
+        baseline,
+    ])?;
+    let mut parts = vec![];
+    let mut skipped = 0;
+    for n in 1..=count {
+        let shard = format!("{n}/{count}");
+        let output = format!("reports/{n}");
+        let log = run(&[
+            "run",
+            "--reporters",
+            "progress-compact,json",
+            "--coverage-file",
+            "coverage/coverage.json",
+            "--mutate",
+            target,
+            "--shard",
+            &shard,
+            "--shard-strategy",
+            "cost",
+            "--baseline-file",
+            baseline,
+            "--output",
+            &output,
+        ])?;
+        let log = String::from_utf8(log.stderr)?;
+        skipped += usize::from(log.contains("skipped reason=no-covered-mutations"));
+        parts.push(format!("{output}/mutation.json"));
+    }
+    assert!(skipped > 0);
+    let mut args = vec!["merge"];
+    args.extend(parts.iter().map(String::as_str));
+    args.extend(["--reporters", "json", "--output", "reports/merged"]);
+    run(&args)?;
+    let merged: Value =
+        serde_json::from_slice(&fs::read(root.join("reports/merged/mutation.json"))?)?;
+    assert_eq!(statuses(&merged, 5), found);
+    assert_eq!(statuses(&merged, 2), statuses(&mixed, 2));
+    Ok(())
+}
+
+#[test]
 fn enclosing_statement_selects_tests_for_counterless_lines() -> Result<()> {
     let dir = project(
         "def total(own, shared)\n  own ||\n    shared + 1\nend\ndef fees(v)\n  audit = v\n  [\n    1,\n    audit + 2,\n  ]\nend\ndef unused(v)\n  v ||\n    v + 3\nend\n",
